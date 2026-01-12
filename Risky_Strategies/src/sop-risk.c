@@ -2,6 +2,7 @@
 //#include <cstddef>
 //#include <memory_resource>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,21 @@ typedef struct player{
     pthread_mutex_t *mx_print;
     pthread_mutex_t *mx_region;
 } player_args_t;
+
+typedef struct signal_thread{
+    pthread_t thread;
+    pthread_t thread_A;
+    pthread_t thread_B;
+    region_t *regions;
+    volatile int *give_up_A;
+    volatile int *give_up_B;
+    sigset_t *mask;
+    volatile int *SIGTERM_flag;
+    pthread_mutex_t *mx_print;
+    pthread_mutex_t *mx_region;
+    unsigned int seed;
+    int num_of_regions;
+} sigthread_args_t;
 
 void print_board(region_t *regions, pthread_mutex_t *print_mutex, int num_of_regions){
     pthread_mutex_lock(print_mutex);
@@ -122,6 +138,38 @@ void* player_thread(void* arguments){
     return NULL;
 }
 
+void* signal_thread(void* arguments){
+
+    sigthread_args_t* args = (sigthread_args_t*)arguments;
+    int signal;
+
+    while(1){
+        sigwait(args->mask, &signal);
+        switch (signal) {
+            case SIGINT:{
+                int rand_region = rand_r(&args->seed) % args->num_of_regions;
+                pthread_mutex_lock(&args->mx_region[rand_region]);
+                if(args->regions[rand_region].owner != '-') {
+                     args->regions[rand_region].owner = '-';
+                }
+                pthread_mutex_unlock(&args->mx_region[rand_region]);
+                print_board(args->regions, args->mx_print, args->num_of_regions);
+                break;
+            }
+            case SIGTERM:{
+                pthread_cancel(args->thread_A);
+                pthread_cancel(args->thread_B);
+                *args->SIGTERM_flag = 1;
+
+                //alternatively can just exit and print a message beforehand
+                
+                return NULL;
+            }
+        }
+    }
+    return NULL;
+}
+
 
 int main(int argc, char** argv) {
 
@@ -134,6 +182,14 @@ int main(int argc, char** argv) {
     }
 
     srand(time(NULL));
+
+    sigset_t mask, oldmask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &mask, &oldmask);
+
+    volatile int sigterm_flag = 0;
 
     int num_of_regions = 0;
     region_t *regions = load_regions(argv[1], &num_of_regions);
@@ -186,28 +242,45 @@ int main(int argc, char** argv) {
     if (pthread_create(&player_A.thread, NULL, player_thread, &player_A)) ERR("create");
     if (pthread_create(&player_B.thread, NULL, player_thread, &player_B)) ERR("create");
 
+    sigthread_args_t sig_args = {0};
+    sig_args.thread_A = player_A.thread;
+    sig_args.thread_B = player_B.thread;
+    sig_args.regions = regions;
+    sig_args.give_up_A = &give_up_A;
+    sig_args.give_up_B = &give_up_B;
+    sig_args.mask = &mask;
+    sig_args.mx_print = &print_mutex;
+    sig_args.mx_region = region_mutexes;
+    sig_args.seed = rand();
+    sig_args.num_of_regions = num_of_regions;
+    sig_args.SIGTERM_flag = &sigterm_flag;
+
+    if (pthread_create(&sig_args.thread, NULL, signal_thread, &sig_args)) ERR("create sig");
+
     do{
         print_board(regions, &print_mutex, num_of_regions);
     }
-    while(!give_up_A || !give_up_B);
+    while((!give_up_A || !give_up_B) && !sigterm_flag);
 
     if (pthread_join(player_A.thread, NULL)) ERR("join");
     if (pthread_join(player_B.thread, NULL)) ERR("join");
 
-    print_board(regions, &print_mutex, num_of_regions);
+    if(sigterm_flag == 0){
+        print_board(regions, &print_mutex, num_of_regions);
 
-    int points_A = 0;
-    int points_B = 0;
+        int points_A = 0;
+        int points_B = 0;
 
-    for(int i = 0; i < num_of_regions; i++){
-        if(regions[i].owner == 'A'){
-            points_A++;
+        for(int i = 0; i < num_of_regions; i++){
+            if(regions[i].owner == 'A'){
+                points_A++;
+            }
+            else if(regions[i].owner == 'B') points_B++;
         }
-        else if(regions[i].owner == 'B') points_B++;
+
+        printf("Scores: A=%d, B=%d\n", points_A, points_B);
     }
-
-    printf("Scores: A=%d, B=%d\n", points_A, points_B);
-
+    else printf("Robin Hood wins!\n");
 
     for(int i = 0; i < num_of_regions; i++){
         pthread_mutex_destroy(&region_mutexes[i]);
