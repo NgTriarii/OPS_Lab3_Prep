@@ -15,7 +15,8 @@ typedef struct args{
     int n;
     int* array;
     unsigned int seed;
-    int* thread_count;
+    int slot_idx;
+    volatile int* status;
     pthread_mutex_t* mx_arr;
     pthread_mutex_t* mx_thread_count;
 } args_t;
@@ -61,7 +62,7 @@ void* thread_work(void* arguments){
     int a = rand_r(&arg->seed) % (arg->n-1);
     int b = (rand_r(&arg->seed) % (arg->n - a - 1)) + a + 1;
 
-     printf("Thread %lu is starting work\n", arg->thread_id);
+     printf("Thread %lu is starting work\n", pthread_self());
 
     while(a != b && a < b){
 
@@ -79,10 +80,10 @@ void* thread_work(void* arguments){
         b = b-1;
     }
 
-    printf("Thread %lu finished work\n", arg->thread_id);
+    printf("Thread %lu finished work\n", pthread_self());
 
     pthread_mutex_lock(arg->mx_thread_count);
-    (*arg->thread_count)--;
+    arg->status[arg->slot_idx] = 2; 
     pthread_mutex_unlock(arg->mx_thread_count);
 
     free(arg);
@@ -121,6 +122,7 @@ int main(int argc, char* argv[]){
     sigemptyset(&mask);
     sigaddset(&mask, SIGUSR1);
     sigaddset(&mask, SIGUSR2);
+    sigaddset(&mask, SIGINT);
 
     pthread_sigmask(SIG_BLOCK, &mask, &oldmask);
 
@@ -138,33 +140,49 @@ int main(int argc, char* argv[]){
         pthread_mutex_init(&mx_arr[i], NULL);
     }
 
+    pthread_t* thread_ids = calloc(threads, sizeof(pthread_t));
+
+    //Status: 0=Empty, 1=Working, 2=Finished
+    volatile int* thread_status = calloc(threads, sizeof(int));
+
     int thread_count = 0;
 
     pthread_mutex_t mx_thread_count;
     pthread_mutex_init(&mx_thread_count, NULL);
+    
+    int shutdown = 0;
 
-    while(1){
+    while(!shutdown){
         int signal;     
         sigwait(&mask, &signal);
         switch (signal){
             case SIGUSR1:{
 
                 pthread_mutex_lock(&mx_thread_count);
+
+                for(int i=0; i<threads; i++){
+                    if(thread_status[i] == 2){
+                        pthread_join(thread_ids[i], NULL);
+                        thread_status[i] = 0;
+                        thread_count--;
+                    }
+                }
+
                 if(thread_count >= threads){
                     pthread_mutex_unlock(&mx_thread_count);
-                    printf("All threads busy, aborting request");
+                    printf("All threads busy, aborting request\n");
                     break;
+                }
+                
+                int idx = -1;
+                for(int i=0; i<threads; i++){
+                    if(thread_status[i] == 0) { idx = i; break; }
                 }
 
                 thread_count++;
+                thread_status[idx] = 1;
                 
                 pthread_mutex_unlock(&mx_thread_count);
-
-                pthread_attr_t threadAttr;
-                if (pthread_attr_init(&threadAttr))
-                    ERR("Couldn't create pthread_attr_t");
-                if (pthread_attr_setdetachstate(&threadAttr, PTHREAD_CREATE_DETACHED))
-                    ERR("Couldn't setdetachsatate on pthread_attr_t");
 
                 args_t* args = malloc(sizeof(args_t));
                 if (!args) ERR("malloc");
@@ -174,11 +192,11 @@ int main(int argc, char* argv[]){
                 args->n = n;
                 args->seed = rand();
                 args->mx_thread_count = &mx_thread_count;
-                args->thread_count = &thread_count;
+                args->slot_idx = idx; 
+                args->status = thread_status;
 
-                if(pthread_create(&args->thread_id, &threadAttr, thread_work, args)) ERR("pthread_create");
-
-                pthread_attr_destroy(&threadAttr);
+                if(pthread_create(&thread_ids[idx], NULL, thread_work, args)) ERR("pthread_create");
+                args->thread_id = thread_ids[idx];
 
                 break;
 
@@ -198,8 +216,6 @@ int main(int argc, char* argv[]){
                 args->mx_arr = mx_arr;
                 args->n = n;
                 args->seed = rand();
-                args->mx_thread_count = &mx_thread_count;
-                args->thread_count = &thread_count;
 
                 if(pthread_create(&args->thread_id, &threadAttr, printer_thread, args)) ERR("pthread_create");
 
@@ -207,7 +223,30 @@ int main(int argc, char* argv[]){
 
                 break;
             }
+            case SIGINT: {
+                printf("\nSIGINT received\n");
+                shutdown = 1;
+                break;
+            }
         }
     }
+
+    for(int i=0; i<threads; i++){
+        if(thread_status[i] != 0){
+            pthread_join(thread_ids[i], NULL);
+        }
+    }
+
+    free(thread_ids);
+    free((void*)thread_status);
+    free(array);
+    for(int i = 0; i < n; i++){
+        pthread_mutex_destroy(&mx_arr[i]);
+    }
+    free(mx_arr);
+
+    pthread_mutex_destroy(&mx_thread_count);
+
+    return 0;
 
 }
